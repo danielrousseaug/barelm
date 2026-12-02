@@ -47,9 +47,12 @@ void quantize_row(const float* x, BlockQ8* out, size_t n) {
 // the scale and the full [-8, 7] range gets used.
 void quantize_row(const float* x, BlockQ4* out, size_t n) {
     for (size_t b = 0; b < n / kBlock; b++, x += kBlock) {
-        float extreme = 0;
+        // The first of two equal magnitudes wins. Comparing against fabs(extreme) instead
+        // of keeping amax separately is miscompiled by Apple clang 17 at -O3, which then
+        // lets a later tie win when the first element is the extreme.
+        float amax = 0, extreme = 0;
         for (int j = 0; j < kBlock; j++)
-            if (std::fabs(x[j]) > std::fabs(extreme)) extreme = x[j];
+            if (std::fabs(x[j]) > amax) amax = std::fabs(x[j]), extreme = x[j];
         const float scale = extreme / -8;
         const float inv = scale ? 1.0f / scale : 0.0f;
         out[b].scale = scale;
