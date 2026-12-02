@@ -14,7 +14,7 @@ namespace {
 // The embedding table doubles as the output layer, where errors hit the scores
 // directly, so 4-bit files keep it at 8 bits. llama.cpp makes the same choice.
 DType target_type(const TensorInfo& t, DType type) {
-    if (t.dims.size() < 2) return t.type;
+    if (t.rows() == 1) return t.type;
     if (t.name == "token_embd.weight" || t.name == "output.weight") return DType::Q8_0;
     return type;
 }
