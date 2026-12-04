@@ -4,7 +4,6 @@ FLAGS    := -std=c++20 -Wall -Wextra -pthread $(CXXFLAGS)
 
 LIB   := $(filter-out src/main.cpp,$(wildcard src/*.cpp))
 OBJ   := $(LIB:src/%.cpp=build/%.o)
-TESTS := build/test_kernels build/test_tokenizer build/test_logits
 MODELS := models/smollm2-360m
 
 all: build/barelm
@@ -25,11 +24,14 @@ build/tests/%.o: tests/%.cpp | build/tests
 build/tests:
 	mkdir -p $@
 
-# Kernel tests need no model. The other two need `make model` first.
-test: $(TESTS)
-	build/test_kernels
-	build/test_tokenizer $(MODELS)-q8_0.gguf tests/golden/tokens.txt
-	build/test_logits $(MODELS)-f32.gguf tests/golden/logits.bin
+# `make -j test` runs these side by side. Only test-kernels works without a model.
+test: test-kernels test-tokenizer test-scalar test-neon test-packed
+test-kernels: build/test_kernels
+	$<
+test-tokenizer: build/test_tokenizer
+	$< $(MODELS)-q8_0.gguf tests/golden/tokens.txt
+test-scalar test-neon test-packed: test-%: build/test_logits
+	$< $(MODELS)-f32.gguf tests/golden/logits.bin $*
 
 model: build/barelm
 	scripts/get_model.sh
@@ -37,6 +39,6 @@ model: build/barelm
 clean:
 	rm -rf build
 
-.PHONY: all test model clean
+.PHONY: all test model clean test-kernels test-tokenizer test-scalar test-neon test-packed
 .SECONDARY:
 -include $(wildcard build/*.d build/tests/*.d)
