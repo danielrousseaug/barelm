@@ -69,16 +69,6 @@ void quantize_input_neon(const float* x, int n, int8_t* q, float* scale) {
     }
 }
 
-void interleave_inputs(const int8_t* q, const float* scale, int n, InputQuad* out) {
-    const int blocks = n / kBlock;
-    for (int b = 0; b < blocks; b++)
-        for (int t = 0; t < 4; t++) {
-            out[b].scale[t] = scale[t * blocks + b];
-            for (int c = 0; c < 4; c++)
-                std::memcpy(out[b].q + 32 * c + 8 * t, q + t * n + b * kBlock + 8 * c, 8);
-        }
-}
-
 // ---------------------------------------------------------------------- packing
 
 void pack(const float* src, int rows, int cols, float* dst) {
@@ -94,7 +84,7 @@ void pack(const BlockQ8* src, int rows, int cols, PanelQ8* dst) {
             for (int k = 0; k < kPanelQ; k++) {
                 const BlockQ8& in = src[size_t(r + k) * blocks + b];
                 dst->scale[k] = in.scale;
-                for (int c = 0; c < 4; c++) std::memcpy(dst->q + 32 * c + 8 * k, in.q + 8 * c, 8);
+                for (int c = 0; c < 8; c++) std::memcpy(dst->q + 16 * c + 4 * k, in.q + 4 * c, 4);
             }
 }
 
@@ -107,16 +97,32 @@ void pack(const BlockQ4* src, int rows, int cols, PanelQ4* dst) {
                 dst->scale[k] = in.scale;
                 // Flipping the top bit of each nibble turns "value + 8" into a signed
                 // 4-bit value, which removes a subtraction from the kernel.
-                for (int c = 0; c < 2; c++)
-                    for (int j = 0; j < 8; j++) dst->q[32 * c + 8 * k + j] = in.q[8 * c + j] ^ 0x88;
+                for (int c = 0; c < 4; c++)
+                    for (int j = 0; j < 4; j++) dst->q[16 * c + 4 * k + j] = in.q[4 * c + j] ^ 0x88;
             }
 }
 
 // ------------------------------------------------------------------ F32 kernels
 
+// Calls f.operator()<N>() for N == n, so the compiler unrolls the loop over inputs.
+template <class F>
+static inline void with_count(int n, F&& f) {
+    static_assert(kMaxInputs == 8);
+    switch (n) {
+        case 1: return f.template operator()<1>();
+        case 2: return f.template operator()<2>();
+        case 3: return f.template operator()<3>();
+        case 4: return f.template operator()<4>();
+        case 5: return f.template operator()<5>();
+        case 6: return f.template operator()<6>();
+        case 7: return f.template operator()<7>();
+        case 8: return f.template operator()<8>();
+    }
+}
+
 // One panel holds column c of its 8 rows in two vectors, so multiplying by the
 // scalar x[c] updates all 8 row sums with no horizontal add at the end.
-void gemm_packed(const float* w, const float* x, size_t ldx, int tokens, int cols, float* y, size_t ldy) {
+void gemm_packed(const float* w, const float* x, size_t ldx, int inputs, int cols, float* y, size_t ldy) {
     auto kernel = [&]<int T>() {
         float32x4_t lo[T], hi[T];
         for (int t = 0; t < T; t++) lo[t] = vld1q_f32(y + t * ldy), hi[t] = vld1q_f32(y + t * ldy + 4);
@@ -144,16 +150,7 @@ void gemm_packed(const float* w, const float* x, size_t ldx, int tokens, int col
             }
         for (int t = 0; t < T; t++) vst1q_f32(y + t * ldy, lo[t]), vst1q_f32(y + t * ldy + 4, hi[t]);
     };
-    switch (tokens) {
-        case 1: return kernel.operator()<1>();
-        case 2: return kernel.operator()<2>();
-        case 3: return kernel.operator()<3>();
-        case 4: return kernel.operator()<4>();
-        case 5: return kernel.operator()<5>();
-        case 6: return kernel.operator()<6>();
-        case 7: return kernel.operator()<7>();
-        case 8: return kernel.operator()<8>();
-    }
+    with_count(inputs, kernel);
 }
 
 // With a single input, one panel gives only two dependent chains. Running four
@@ -180,34 +177,45 @@ void gemv_packed(const float* w, const float* x, int panels, int cols, float* y)
 
 // ------------------------------------------------------------ quantized kernels
 
-// Integer dot products of one block of four rows with one input: {r0, r1, r2, r3}.
-// Each weight vector holds 8 values from two rows, so the input's 8 values are
-// repeated in both halves.
-static inline int32x4_t block_dot(const PanelQ8& w, const int8_t* x) {
-    int32x4_t r01 = vdupq_n_s32(0), r23 = r01;
-    for (int c = 0; c < 4; c++) {
-        const int8x16_t in = vcombine_s8(vld1_s8(x + 8 * c), vld1_s8(x + 8 * c));
-        r01 = vdotq_s32(r01, vld1q_s8(w.q + 32 * c), in);
-        r23 = vdotq_s32(r23, vld1q_s8(w.q + 32 * c + 16), in);
+// Adds the integer dot products of one 32-column block: sums[t] is {r0, r1, r2, r3}
+// for input t. sdot "by lane" repeats four input bytes against all four rows, so the
+// row sums come out in order with no shuffling afterwards.
+//
+// smmla does twice the work per instruction, but the M4 starts half as many of them
+// per cycle and its 2x2 results need regrouping. This version measured the same or
+// faster, and also runs on CPUs without smmla.
+template <int T>
+static inline void block_dot(const PanelQ8& w, const int8_t* x, size_t ldx, int32x4_t* sums) {
+    for (int half = 0; half < 2; half++) {
+        int8x16_t in[T];
+        for (int t = 0; t < T; t++) in[t] = vld1q_s8(x + t * ldx + 16 * half);
+        auto step = [&]<int L>() {
+            const int8x16_t v = vld1q_s8(w.q + 64 * half + 16 * L);
+            for (int t = 0; t < T; t++) sums[t] = vdotq_laneq_s32(sums[t], v, in[t], L);
+        };
+        step.template operator()<0>();
+        step.template operator()<1>();
+        step.template operator()<2>();
+        step.template operator()<3>();
     }
-    return vpaddq_s32(r01, r23);
 }
 
 // Moving each nibble to the top of its byte sign-extends it for free but makes the
 // sum 16 times too large; kScale below divides that back out, exactly.
-static inline int32x4_t block_dot(const PanelQ4& w, const int8_t* x) {
+template <int T>
+static inline void block_dot(const PanelQ4& w, const int8_t* x, size_t ldx, int32x4_t* sums) {
     const uint8x16_t top = vdupq_n_u8(0xf0);
-    int32x4_t r01 = vdupq_n_s32(0), r23 = r01;
-    for (int c = 0; c < 2; c++) {
-        const int8x16_t lo = vcombine_s8(vld1_s8(x + 8 * c), vld1_s8(x + 8 * c));
-        const int8x16_t hi = vcombine_s8(vld1_s8(x + 16 + 8 * c), vld1_s8(x + 16 + 8 * c));
-        const uint8x16_t a = vld1q_u8(w.q + 32 * c), b = vld1q_u8(w.q + 32 * c + 16);
-        r01 = vdotq_s32(r01, vreinterpretq_s8_u8(vshlq_n_u8(a, 4)), lo);
-        r01 = vdotq_s32(r01, vreinterpretq_s8_u8(vandq_u8(a, top)), hi);
-        r23 = vdotq_s32(r23, vreinterpretq_s8_u8(vshlq_n_u8(b, 4)), lo);
-        r23 = vdotq_s32(r23, vreinterpretq_s8_u8(vandq_u8(b, top)), hi);
-    }
-    return vpaddq_s32(r01, r23);
+    int8x16_t lo[T], hi[T];
+    for (int t = 0; t < T; t++) lo[t] = vld1q_s8(x + t * ldx), hi[t] = vld1q_s8(x + t * ldx + 16);
+    auto step = [&]<int L>() {
+        const uint8x16_t v = vld1q_u8(w.q + 16 * L);
+        const int8x16_t a = vreinterpretq_s8_u8(vshlq_n_u8(v, 4)), b = vreinterpretq_s8_u8(vandq_u8(v, top));
+        for (int t = 0; t < T; t++) sums[t] = vdotq_laneq_s32(vdotq_laneq_s32(sums[t], a, lo[t], L), b, hi[t], L);
+    };
+    step.template operator()<0>();
+    step.template operator()<1>();
+    step.template operator()<2>();
+    step.template operator()<3>();
 }
 
 template <class Panel>
@@ -216,89 +224,24 @@ template <>
 constexpr float kScale<PanelQ4> = 1.0f / 16;
 
 template <class Panel>
-static inline float32x4_t panel_scale(const Panel& w) {
-    return vmulq_n_f32(vcvt_f32_f16(vld1_f16(w.scale)), kScale<Panel>);
-}
-
-template <class Panel>
-static void gemv_q(const Panel* w, const int8_t* x, const float* xs, int panels, int cols, float* y) {
+static void gemm_q(const Panel* w, const int8_t* x, const float* xs, int inputs, int cols, float* y, size_t ldy) {
     const int blocks = cols / kBlock;
-    int p = 0;
-    // Two panels at a time, so the float accumulation is not one long chain.
-    for (; p + 2 <= panels; p += 2, w += 2 * blocks, y += 2 * kPanelQ) {
-        float32x4_t a = vdupq_n_f32(0), b = a;
-        for (int i = 0; i < blocks; i++) {
-            const Panel &wa = w[i], &wb = w[blocks + i];
-            a = vfmaq_f32(a, vcvtq_f32_s32(block_dot(wa, x + i * kBlock)), vmulq_n_f32(panel_scale(wa), xs[i]));
-            b = vfmaq_f32(b, vcvtq_f32_s32(block_dot(wb, x + i * kBlock)), vmulq_n_f32(panel_scale(wb), xs[i]));
+    with_count(inputs, [&]<int T>() {
+        float32x4_t acc[T] = {};
+        for (int b = 0; b < blocks; b++) {
+            int32x4_t sums[T] = {};
+            block_dot<T>(w[b], x + b * kBlock, cols, sums);
+            const float32x4_t ws = vmulq_n_f32(vcvt_f32_f16(vld1_f16(w[b].scale)), kScale<Panel>);
+            for (int t = 0; t < T; t++)
+                acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(sums[t]), vmulq_n_f32(ws, xs[t * blocks + b]));
         }
-        vst1q_f32(y, a);
-        vst1q_f32(y + 4, b);
-    }
-    if (p < panels) {
-        float32x4_t a = vdupq_n_f32(0);
-        for (int i = 0; i < blocks; i++)
-            a = vfmaq_f32(a, vcvtq_f32_s32(block_dot(w[i], x + i * kBlock)), vmulq_n_f32(panel_scale(w[i]), xs[i]));
-        vst1q_f32(y, a);
-    }
+        for (int t = 0; t < T; t++) vst1q_f32(y + t * ldy, acc[t]);
+    });
 }
 
-void gemv_packed(const PanelQ8* w, const int8_t* x, const float* xs, int panels, int cols, float* y) {
-    gemv_q(w, x, xs, panels, cols, y);
+void gemm_packed(const PanelQ8* w, const int8_t* x, const float* xs, int inputs, int cols, float* y, size_t ldy) {
+    gemm_q(w, x, xs, inputs, cols, y, ldy);
 }
-void gemv_packed(const PanelQ4* w, const int8_t* x, const float* xs, int panels, int cols, float* y) {
-    gemv_q(w, x, xs, panels, cols, y);
+void gemm_packed(const PanelQ4* w, const int8_t* x, const float* xs, int inputs, int cols, float* y, size_t ldy) {
+    gemm_q(w, x, xs, inputs, cols, y, ldy);
 }
-
-#ifdef __ARM_FEATURE_MATMUL_INT8
-
-// smmla multiplies a 2x8 matrix by an 8x2 matrix: 32 multiply-adds, twice sdot.
-// Four accumulators cover the 4x4 result as 2x2 tiles, named rows_inputs.
-struct Tiles {
-    int32x4_t r01_t01, r01_t23, r23_t01, r23_t23;
-    inline void add(int8x16_t w01, int8x16_t w23, const int8_t* x) {
-        const int8x16_t t01 = vld1q_s8(x), t23 = vld1q_s8(x + 16);
-        r01_t01 = vmmlaq_s32(r01_t01, w01, t01);
-        r01_t23 = vmmlaq_s32(r01_t23, w01, t23);
-        r23_t01 = vmmlaq_s32(r23_t01, w23, t01);
-        r23_t23 = vmmlaq_s32(r23_t23, w23, t23);
-    }
-};
-
-static inline void block_mul(const PanelQ8& w, const InputQuad& x, Tiles& t) {
-    for (int c = 0; c < 4; c++) t.add(vld1q_s8(w.q + 32 * c), vld1q_s8(w.q + 32 * c + 16), x.q + 32 * c);
-}
-
-static inline void block_mul(const PanelQ4& w, const InputQuad& x, Tiles& t) {
-    const uint8x16_t top = vdupq_n_u8(0xf0);
-    for (int c = 0; c < 2; c++) {
-        const uint8x16_t a = vld1q_u8(w.q + 32 * c), b = vld1q_u8(w.q + 32 * c + 16);
-        t.add(vreinterpretq_s8_u8(vshlq_n_u8(a, 4)), vreinterpretq_s8_u8(vshlq_n_u8(b, 4)), x.q + 32 * c);
-        t.add(vreinterpretq_s8_u8(vandq_u8(a, top)), vreinterpretq_s8_u8(vandq_u8(b, top)), x.q + 64 + 32 * c);
-    }
-}
-
-template <class Panel>
-static void gemm_q(const Panel* w, const InputQuad* x, int cols, float* y, size_t ldy) {
-    float32x4_t acc[4] = {};
-    for (int i = 0; i < cols / kBlock; i++) {
-        Tiles t{};
-        block_mul(w[i], x[i], t);
-        // Regroup the 2x2 tiles into one vector of four rows per input.
-        const int32x4_t sums[4] = {
-            vuzp1q_s32(t.r01_t01, t.r23_t01), vuzp2q_s32(t.r01_t01, t.r23_t01),
-            vuzp1q_s32(t.r01_t23, t.r23_t23), vuzp2q_s32(t.r01_t23, t.r23_t23)};
-        const float32x4_t ws = panel_scale(w[i]);
-        for (int k = 0; k < 4; k++)
-            acc[k] = vfmaq_f32(acc[k], vcvtq_f32_s32(sums[k]), vmulq_n_f32(ws, x[i].scale[k]));
-    }
-    for (int k = 0; k < 4; k++) vst1q_f32(y + k * ldy, acc[k]);
-}
-
-void gemm_packed(const PanelQ8* w, const InputQuad* x, int cols, float* y, size_t ldy) { gemm_q(w, x, cols, y, ldy); }
-void gemm_packed(const PanelQ4* w, const InputQuad* x, int cols, float* y, size_t ldy) { gemm_q(w, x, cols, y, ldy); }
-
-#else
-void gemm_packed(const PanelQ8*, const InputQuad*, int, float*, size_t) { __builtin_trap(); }
-void gemm_packed(const PanelQ4*, const InputQuad*, int, float*, size_t) { __builtin_trap(); }
-#endif

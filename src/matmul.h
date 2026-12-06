@@ -48,5 +48,4 @@ class Multiplier {
     Kernel kernel_;
     std::vector<int8_t> q_;
     std::vector<float> scale_;
-    std::vector<InputQuad> quads_;
 };

@@ -19,26 +19,21 @@ enum class Kernel { Scalar, Neon, Packed };
 
 // Packed layouts. A panel is a group of rows stored together:
 //   F32    8 rows, interleaved one value at a time (column by column)
-//   Q8/Q4  4 rows, interleaved 8 bytes at a time, which is the shape the smmla
-//          instruction (2x8 times 8x2) takes
+//   Q8/Q4  4 rows, interleaved 4 bytes at a time, so one 16-byte vector holds four
+//          columns of all four rows and one sdot instruction updates all four sums
 constexpr int kPanelF32 = 8;
 constexpr int kPanelQ = 4;
+constexpr int kMaxInputs = 8;  // most inputs one gemm_packed call takes
 
 struct PanelQ8 {
     __fp16 scale[4];
-    int8_t q[4 * kBlock];  // row0[0:8] row1[0:8] row2[0:8] row3[0:8] row0[8:16] ...
+    int8_t q[4 * kBlock];  // row0[0:4] row1[0:4] row2[0:4] row3[0:4] row0[4:8] ...
 };
 struct PanelQ4 {
     __fp16 scale[4];
     uint8_t q[2 * kBlock];  // same order; nibbles are stored signed instead of biased
 };
 static_assert(sizeof(PanelQ8) == 4 * sizeof(BlockQ8) && sizeof(PanelQ4) == 4 * sizeof(BlockQ4));
-
-// Four quantized input rows interleaved the same way.
-struct InputQuad {
-    float scale[4];
-    int8_t q[4 * kBlock];
-};
 
 // --- dot products over one row of n values ---
 float dot_scalar(const float* w, const float* x, int n);
@@ -51,7 +46,6 @@ float dot_neon(const BlockQ4* w, const int8_t* x, const float* xs, int n);
 // Quantizes inputs to int8. x: n values; q: n values; scale: n / 32 values.
 void quantize_input_scalar(const float* x, int n, int8_t* q, float* scale);
 void quantize_input_neon(const float* x, int n, int8_t* q, float* scale);
-void interleave_inputs(const int8_t* q, const float* scale, int n, InputQuad* out);
 
 // --- packing: `rows` is a whole number of panels ---
 void pack(const float* src, int rows, int cols, float* dst);
@@ -59,19 +53,12 @@ void pack(const BlockQ8* src, int rows, int cols, PanelQ8* dst);
 void pack(const BlockQ4* src, int rows, int cols, PanelQ4* dst);
 
 // --- packed kernels ---
-// y[r] for `panels` consecutive panels and one input.
+// One F32 slab of 8 rows and `cols` columns times up to kMaxInputs inputs, added to
+// y[t * ldy + r]. Inputs are ldx floats apart.
+void gemm_packed(const float* w, const float* x, size_t ldx, int inputs, int cols, float* y, size_t ldy);
+// Same for one quantized panel of 4 rows, overwriting y. Input t starts at x + t * cols
+// and its block scales at xs + t * cols / 32.
+void gemm_packed(const PanelQ8* w, const int8_t* x, const float* xs, int inputs, int cols, float* y, size_t ldy);
+void gemm_packed(const PanelQ4* w, const int8_t* x, const float* xs, int inputs, int cols, float* y, size_t ldy);
+// F32 with a single input and any number of panels: y[r] = dot(row r, x).
 void gemv_packed(const float* w, const float* x, int panels, int cols, float* y);
-void gemv_packed(const PanelQ8* w, const int8_t* x, const float* xs, int panels, int cols, float* y);
-void gemv_packed(const PanelQ4* w, const int8_t* x, const float* xs, int panels, int cols, float* y);
-
-// F32: adds panel columns [0, cols) times `tokens` <= 8 inputs into y[t * ldy + r].
-void gemm_packed(const float* w, const float* x, size_t ldx, int tokens, int cols, float* y, size_t ldy);
-// Quantized: one panel times four inputs. Requires kHasI8mm.
-void gemm_packed(const PanelQ8* w, const InputQuad* x, int cols, float* y, size_t ldy);
-void gemm_packed(const PanelQ4* w, const InputQuad* x, int cols, float* y, size_t ldy);
-
-#ifdef __ARM_FEATURE_MATMUL_INT8
-constexpr bool kHasI8mm = true;
-#else
-constexpr bool kHasI8mm = false;  // M1: falls back to one input at a time
-#endif

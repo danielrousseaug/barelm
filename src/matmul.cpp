@@ -25,19 +25,13 @@ float dot(Kernel k, const Block* w, const int8_t* x, const float* xs, int n) {
 }
 
 template <class Panel>
-void run_packed(const Matrix& w, const int8_t* q, const float* scale, const InputQuad* quads, int n, int begin,
-                int end, float* y) {
+void run_packed(const Matrix& w, const int8_t* q, const float* scale, int n, int begin, int end, float* y) {
     const int blocks = w.cols / kBlock;
-    const auto* panels = reinterpret_cast<const Panel*>(w.data) + size_t(begin / kPanelQ) * blocks;
-    int t = 0;
-    if (kHasI8mm)
-        for (; t + 4 <= n; t += 4)
-            for (int r = begin; r < end; r += kPanelQ)
-                gemm_packed(panels + size_t((r - begin) / kPanelQ) * blocks, quads + size_t(t / 4) * blocks, w.cols,
-                            y + size_t(t) * w.rows + r, w.rows);
-    for (; t < n; t++)
-        gemv_packed(panels, q + size_t(t) * w.cols, scale + size_t(t) * blocks, (end - begin) / kPanelQ, w.cols,
-                    y + size_t(t) * w.rows + begin);
+    const auto* panels = reinterpret_cast<const Panel*>(w.data);
+    for (int t = 0; t < n; t += kMaxInputs)
+        for (int r = begin; r < end; r += kPanelQ)
+            gemm_packed(panels + size_t(r / kPanelQ) * blocks, q + size_t(t) * w.cols, scale + size_t(t) * blocks,
+                        std::min(kMaxInputs, n - t), w.cols, y + size_t(t) * w.rows + r, w.rows);
 }
 
 void run_packed_f32(const Matrix& w, const float* x, int n, int begin, int end, float* y) {
@@ -53,8 +47,8 @@ void run_packed_f32(const Matrix& w, const float* x, int n, int begin, int end, 
         const int nc = std::min(kF32Cols, w.cols - c);
         for (int r = begin; r < end; r += kPanelF32) {
             const float* slab = data + size_t(r) * w.cols + size_t(c) * kPanelF32;
-            for (int t = 0; t < n; t += 8)
-                gemm_packed(slab, x + size_t(t) * w.cols + c, w.cols, std::min(8, n - t), nc,
+            for (int t = 0; t < n; t += kMaxInputs)
+                gemm_packed(slab, x + size_t(t) * w.cols + c, w.cols, std::min(kMaxInputs, n - t), nc,
                             y + size_t(t) * w.rows + r, w.rows);
         }
     }
@@ -75,10 +69,10 @@ void Matrix::get_row(int r, float* out) const {
             const int j = c % kBlock;
             if (type == DType::Q8_0) {
                 const PanelQ8& p = reinterpret_cast<const PanelQ8*>(data)[first + c / kBlock];
-                out[c] = float(p.scale[k]) * p.q[j / 8 * 32 + 8 * k + j % 8];
+                out[c] = float(p.scale[k]) * p.q[j / 4 * 16 + 4 * k + j % 4];
             } else {
                 const PanelQ4& p = reinterpret_cast<const PanelQ4*>(data)[first + c / kBlock];
-                const int byte = p.q[j % 16 / 8 * 32 + 8 * k + j % 8] ^ 0x88;
+                const int byte = p.q[j % 16 / 4 * 16 + 4 * k + j % 4] ^ 0x88;
                 out[c] = float(p.scale[k]) * ((j < 16 ? byte & 15 : byte >> 4) - 8);
             }
         }
@@ -120,15 +114,10 @@ void Multiplier::quantize_inputs(const float* x, int n, int cols) {
     const int blocks = cols / kBlock;
     q_.resize(std::max(q_.size(), size_t(n) * cols));
     scale_.resize(std::max(scale_.size(), size_t(n) * blocks));
-    quads_.resize(std::max(quads_.size(), size_t(n / 4) * blocks));
+    auto* quantize = kernel_ == Kernel::Scalar ? quantize_input_scalar : quantize_input_neon;
     pool_.parallel_for((n + 3) / 4, [&](int g) {
-        for (int t = 4 * g; t < std::min(n, 4 * g + 4); t++) {
-            auto* quantize = kernel_ == Kernel::Scalar ? quantize_input_scalar : quantize_input_neon;
+        for (int t = 4 * g; t < std::min(n, 4 * g + 4); t++)
             quantize(x + size_t(t) * cols, cols, &q_[size_t(t) * cols], &scale_[size_t(t) * blocks]);
-        }
-        if (kernel_ == Kernel::Packed && kHasI8mm && 4 * g + 4 <= n)
-            interleave_inputs(&q_[size_t(4 * g) * cols], &scale_[size_t(4 * g) * blocks], cols,
-                              &quads_[size_t(g) * blocks]);
     });
 }
 
@@ -136,8 +125,8 @@ void Multiplier::run_rows(const Job& job, const float* x, int n, int begin, int 
     const Matrix& w = *job.w;
     if (w.packed) {
         if (w.type == DType::F32) run_packed_f32(w, x, n, begin, end, job.y);
-        if (w.type == DType::Q8_0) run_packed<PanelQ8>(w, q_.data(), scale_.data(), quads_.data(), n, begin, end, job.y);
-        if (w.type == DType::Q4_0) run_packed<PanelQ4>(w, q_.data(), scale_.data(), quads_.data(), n, begin, end, job.y);
+        if (w.type == DType::Q8_0) run_packed<PanelQ8>(w, q_.data(), scale_.data(), n, begin, end, job.y);
+        if (w.type == DType::Q4_0) run_packed<PanelQ4>(w, q_.data(), scale_.data(), n, begin, end, job.y);
         return;
     }
     const size_t stride = row_bytes(w.type, w.cols);
@@ -163,7 +152,7 @@ void Multiplier::run(std::initializer_list<Job> jobs, const float* x, int n) {
         if (!w.packed) return std::max(1, (w.rows + pool_.size() - 1) / pool_.size());
         if (w.type == DType::F32) return kF32Rows;
         const int rows = kL1Bytes / int(row_bytes(w.type, w.cols));
-        return std::max(2 * kPanelQ, rows / (2 * kPanelQ) * (2 * kPanelQ));
+        return std::max(kPanelQ, rows / kPanelQ * kPanelQ);
     };
 
     int tasks = 0;
