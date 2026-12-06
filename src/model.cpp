@@ -171,20 +171,27 @@ void Model::attention(int l, int n) {
     // share one key/value head (grouped-query attention).
     const int share = cfg_.heads / cfg_.kv_heads;
     const float scale = 1 / std::sqrt(float(hd));
-    constexpr int kTokens = 16;  // per task
+    constexpr int kTokens = 16, kQueries = 4;  // tokens per task, tokens per kernel call
     const int groups = (n + kTokens - 1) / kTokens;
     pool_.parallel_for(cfg_.heads * groups, [&](int task) {
         thread_local std::vector<float> scores;
         const int h = task % cfg_.heads, first = task / cfg_.heads * kTokens;
         const float* keys = cache(keys_, l, h / share, 0);
         const float* values = cache(values_, l, h / share, 0);
-        for (int t = first; t < std::min(n, first + kTokens); t++) {
-            const int len = pos_ + t + 1;
-            if (int(scores.size()) < len) scores.resize(context_);
-            ops_.rows_dot(keys, len, hd, &q_[size_t(t) * q_dim + h * hd], scores.data());
-            for (int i = 0; i < len; i++) scores[i] *= scale;
-            ops_.softmax(scores.data(), len);
-            ops_.rows_sum(values, len, hd, scores.data(), &att_[size_t(t) * q_dim + h * hd]);
+        for (int t = first; t < std::min(n, first + kTokens); t += kQueries) {
+            // Score a few tokens together against all the keys the last of them can
+            // see, then give each token zero weight on anything after itself.
+            const int m = std::min({kQueries, n - t, first + kTokens - t}), len = pos_ + t + m;
+            if (int(scores.size()) < kQueries * len) scores.resize(size_t(kQueries) * context_);
+            ops_.rows_dot(keys, len, hd, &q_[size_t(t) * q_dim + h * hd], q_dim, m, scores.data(), len);
+            for (int k = 0; k < m; k++) {
+                float* s = &scores[size_t(k) * len];
+                const int visible = pos_ + t + k + 1;
+                for (int i = 0; i < visible; i++) s[i] *= scale;
+                ops_.softmax(s, visible);
+                std::fill(s + visible, s + len, 0.0f);
+            }
+            ops_.rows_sum(values, len, hd, scores.data(), len, m, &att_[size_t(t) * q_dim + h * hd], q_dim);
         }
     });
 

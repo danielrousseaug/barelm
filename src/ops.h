@@ -4,10 +4,12 @@
 #pragma once
 
 struct Ops {
-    // out[i] = dot(rows[i], v) for n contiguous rows of length d
-    void (*rows_dot)(const float* rows, int n, int d, const float* v, float* out);
-    // out = sum over i of w[i] * rows[i]
-    void (*rows_sum)(const float* rows, int n, int d, const float* w, float* out);
+    // Both take n contiguous rows of length d and work on m vectors at once, each
+    // stored `ldv` or `ldo` floats after the previous one.
+    // out[k][i] = dot(rows[i], v[k])
+    void (*rows_dot)(const float* rows, int n, int d, const float* v, int ldv, int m, float* out, int ldo);
+    // out[k] = sum over i of w[k][i] * rows[i]
+    void (*rows_sum)(const float* rows, int n, int d, const float* w, int ldw, int m, float* out, int ldo);
     void (*softmax)(float* x, int n);
     // gate = silu(gate) * up, where silu(x) = x / (1 + exp(-x))
     void (*silu_mul)(float* gate, const float* up, int n);

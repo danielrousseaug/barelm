@@ -139,12 +139,19 @@ static void test_ops() {
     };
     for (const int d : {2, 6, 8, 64, 70})
         for (const int n : {1, 3, 4, 9, 130}) {
-            const auto rows = randn(size_t(n) * d), v = randn(d), w = randn(n);
-            std::vector<float> a(n), b(n), c(d), e(d);
-            scalar_ops.rows_dot(rows.data(), n, d, v.data(), b.data()), neon_ops.rows_dot(rows.data(), n, d, v.data(), a.data());
-            close(a, b, 1e-5f, "rows_dot");
-            scalar_ops.rows_sum(rows.data(), n, d, w.data(), e.data()), neon_ops.rows_sum(rows.data(), n, d, w.data(), c.data());
-            close(c, e, 1e-5f, "rows_sum");
+            const auto rows = randn(size_t(n) * d), v = randn(d);
+            std::vector<float> c(d), e(d);
+            for (const int m : {1, 3, 4, 6}) {
+                const int ldv = d + 3, ldo = n + 5;
+                const auto vs = randn(size_t(m) * ldv), ws = randn(size_t(m) * ldo);
+                std::vector<float> a(size_t(m) * ldo), b = a, f(size_t(m) * ldv), g = f;
+                scalar_ops.rows_dot(rows.data(), n, d, vs.data(), ldv, m, b.data(), ldo);
+                neon_ops.rows_dot(rows.data(), n, d, vs.data(), ldv, m, a.data(), ldo);
+                close(a, b, 1e-5f, "rows_dot");
+                scalar_ops.rows_sum(rows.data(), n, d, ws.data(), ldo, m, g.data(), ldv);
+                neon_ops.rows_sum(rows.data(), n, d, ws.data(), ldo, m, f.data(), ldv);
+                close(f, g, 1e-5f, "rows_sum");
+            }
 
             auto s = randn(n, 40), t = s;
             scalar_ops.softmax(t.data(), n), neon_ops.softmax(s.data(), n);
@@ -222,5 +229,5 @@ int main() {
     test_ops();
     test_threadpool();
     test_bad_files();
-    std::printf("kernels  all passed%s\n", kHasI8mm ? "" : " (no i8mm on this CPU: batched int8 kernel not used)");
+    std::printf("kernels  all passed\n");
 }

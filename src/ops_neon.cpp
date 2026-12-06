@@ -24,59 +24,80 @@ static inline float32x4_t vexp(float32x4_t x) {
     return vfmaq_f32(scale, scale, p);
 }
 
-static void rows_dot(const float* rows, int n, int d, const float* v, float* out) {
-    int i = 0;
-    for (; i + 4 <= n; i += 4) {
-        const float* r[4] = {rows + i * d, rows + (i + 1) * d, rows + (i + 2) * d, rows + (i + 3) * d};
-        float32x4_t lo[4] = {}, hi[4] = {};
-        int j = 0;
-        for (; j + 8 <= d; j += 8) {
-            const float32x4_t v0 = vld1q_f32(v + j), v1 = vld1q_f32(v + j + 4);
-            for (int k = 0; k < 4; k++) {
-                lo[k] = vfmaq_f32(lo[k], vld1q_f32(r[k] + j), v0);
-                hi[k] = vfmaq_f32(hi[k], vld1q_f32(r[k] + j + 4), v1);
-            }
+// Four rows by M vectors. With M = 4, every load feeds four multiplies instead of
+// one, which matters because loads, not multiplies, limit a plain dot product.
+template <int M>
+static inline void dot_tile(const float* rows, int d, const float* v, int ldv, float* out, int ldo) {
+    float32x4_t acc[M][4] = {};
+    int j = 0;
+    for (; j + 4 <= d; j += 4) {
+        float32x4_t r[4];
+        for (int i = 0; i < 4; i++) r[i] = vld1q_f32(rows + i * d + j);
+        for (int k = 0; k < M; k++) {
+            const float32x4_t in = vld1q_f32(v + k * ldv + j);
+            for (int i = 0; i < 4; i++) acc[k][i] = vfmaq_f32(acc[k][i], r[i], in);
         }
-        for (int k = 0; k < 4; k++) lo[k] = vaddq_f32(lo[k], hi[k]);
-        // Pairwise adds turn four vectors into one vector of four row sums.
-        float32x4_t sums = vpaddq_f32(vpaddq_f32(lo[0], lo[1]), vpaddq_f32(lo[2], lo[3]));
-        for (; j < d; j++) {
-            const float32x4_t col = {r[0][j], r[1][j], r[2][j], r[3][j]};
-            sums = vfmaq_n_f32(sums, col, v[j]);
-        }
-        vst1q_f32(out + i, sums);
     }
-    for (; i < n; i++) {
-        float32x4_t acc = vdupq_n_f32(0);
-        int j = 0;
-        for (; j + 4 <= d; j += 4) acc = vfmaq_f32(acc, vld1q_f32(rows + i * d + j), vld1q_f32(v + j));
-        float sum = vaddvq_f32(acc);
-        for (; j < d; j++) sum += rows[i * d + j] * v[j];
-        out[i] = sum;
+    for (int k = 0; k < M; k++) {
+        // Pairwise adds turn four vectors into one vector of four row sums.
+        float32x4_t sums = vpaddq_f32(vpaddq_f32(acc[k][0], acc[k][1]), vpaddq_f32(acc[k][2], acc[k][3]));
+        for (int c = j; c < d; c++) {
+            const float32x4_t col = {rows[c], rows[d + c], rows[2 * d + c], rows[3 * d + c]};
+            sums = vfmaq_n_f32(sums, col, v[k * ldv + c]);
+        }
+        vst1q_f32(out + k * ldo, sums);
     }
 }
 
-static void rows_sum(const float* rows, int n, int d, const float* w, float* out) {
-    std::fill(out, out + d, 0.0f);
-    int i = 0;
-    // Four rows per pass, so out is loaded and stored a quarter as often.
-    for (; i + 4 <= n; i += 4) {
-        const float* r = rows + i * d;
-        const float32x4_t w4 = vld1q_f32(w + i);
-        int j = 0;
-        for (; j + 4 <= d; j += 4) {
-            float32x4_t o = vld1q_f32(out + j);
-            o = vfmaq_laneq_f32(o, vld1q_f32(r + j), w4, 0);
-            o = vfmaq_laneq_f32(o, vld1q_f32(r + d + j), w4, 1);
-            o = vfmaq_laneq_f32(o, vld1q_f32(r + 2 * d + j), w4, 2);
-            o = vfmaq_laneq_f32(o, vld1q_f32(r + 3 * d + j), w4, 3);
-            vst1q_f32(out + j, o);
-        }
-        for (; j < d; j++)
-            for (int k = 0; k < 4; k++) out[j] += w[i + k] * r[k * d + j];
+static void rows_dot(const float* rows, int n, int d, const float* v, int ldv, int m, float* out, int ldo) {
+    int k = 0;
+    auto run = [&]<int M>() {
+        int i = 0;
+        for (; i + 4 <= n; i += 4) dot_tile<M>(rows + i * d, d, v + k * ldv, ldv, out + k * ldo + i, ldo);
+        for (; i < n; i++)
+            for (int q = k; q < k + M; q++) {
+                float sum = 0;
+                for (int j = 0; j < d; j++) sum += rows[i * d + j] * v[q * ldv + j];
+                out[q * ldo + i] = sum;
+            }
+        k += M;
+    };
+    while (k + 4 <= m) run.template operator()<4>();
+    while (k < m) run.template operator()<1>();
+}
+
+// Sums a strip of 4 * W columns over all rows, holding the totals in registers.
+template <int M, int W>
+static inline void sum_strip(const float* rows, int n, int d, const float* w, int ldw, float* out, int ldo) {
+    float32x4_t acc[M][W] = {};
+    for (int i = 0; i < n; i++) {
+        float32x4_t r[W];
+        for (int c = 0; c < W; c++) r[c] = vld1q_f32(rows + i * d + 4 * c);
+        for (int k = 0; k < M; k++)
+            for (int c = 0; c < W; c++) acc[k][c] = vfmaq_n_f32(acc[k][c], r[c], w[k * ldw + i]);
     }
-    for (; i < n; i++)
-        for (int j = 0; j < d; j++) out[j] += w[i] * rows[i * d + j];
+    for (int k = 0; k < M; k++)
+        for (int c = 0; c < W; c++) vst1q_f32(out + k * ldo + 4 * c, acc[k][c]);
+}
+
+static void rows_sum(const float* rows, int n, int d, const float* w, int ldw, int m, float* out, int ldo) {
+    int k = 0;
+    // M * W = 16 running totals either way.
+    auto run = [&]<int M, int W>() {
+        const float* wk = w + k * ldw;
+        float* o = out + k * ldo;
+        int j = 0;
+        for (; j + 4 * W <= d; j += 4 * W) sum_strip<M, W>(rows + j, n, d, wk, ldw, o + j, ldo);
+        for (; j < d; j++)
+            for (int q = 0; q < M; q++) {
+                float sum = 0;
+                for (int i = 0; i < n; i++) sum += wk[q * ldw + i] * rows[i * d + j];
+                o[q * ldo + j] = sum;
+            }
+        k += M;
+    };
+    while (k + 4 <= m) run.template operator()<4, 4>();
+    while (k < m) run.template operator()<1, 16>();
 }
 
 static void softmax(float* x, int n) {

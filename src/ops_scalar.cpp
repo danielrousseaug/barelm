@@ -5,18 +5,21 @@
 
 #include "ops.h"
 
-static void rows_dot(const float* rows, int n, int d, const float* v, float* out) {
-    for (int i = 0; i < n; i++) {
-        float sum = 0;
-        for (int j = 0; j < d; j++) sum += rows[i * d + j] * v[j];
-        out[i] = sum;
-    }
+static void rows_dot(const float* rows, int n, int d, const float* v, int ldv, int m, float* out, int ldo) {
+    for (int k = 0; k < m; k++, v += ldv, out += ldo)
+        for (int i = 0; i < n; i++) {
+            float sum = 0;
+            for (int j = 0; j < d; j++) sum += rows[i * d + j] * v[j];
+            out[i] = sum;
+        }
 }
 
-static void rows_sum(const float* rows, int n, int d, const float* w, float* out) {
-    std::fill(out, out + d, 0.0f);
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < d; j++) out[j] += w[i] * rows[i * d + j];
+static void rows_sum(const float* rows, int n, int d, const float* w, int ldw, int m, float* out, int ldo) {
+    for (int k = 0; k < m; k++, w += ldw, out += ldo) {
+        std::fill(out, out + d, 0.0f);
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < d; j++) out[j] += w[i] * rows[i * d + j];
+    }
 }
 
 static void softmax(float* x, int n) {
