@@ -175,6 +175,7 @@ int cmd_bench(Args& args) {
     const auto prompt = measure(n_prompt, false), gen = measure(n_gen, true);
 
     auto print = [&](const char* name, const std::vector<double>& v) {
+        if (v.empty() && !json) return;
         std::printf(json ? "\"%s\": [" : "%-9s", name);
         for (size_t i = 0; i < v.size(); i++) std::printf(json ? "%s%.3f" : "%s%.1f", i ? (json ? ", " : "  ") : "", v[i]);
         std::printf(json ? "]" : "  tok/s\n");
