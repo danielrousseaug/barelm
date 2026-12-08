@@ -14,6 +14,9 @@ build/barelm: build/main.o $(OBJ)
 build/test_%: build/tests/test_%.o $(OBJ)
 	$(CXX) $(FLAGS) $^ -o $@
 
+build/bandwidth: bench/bandwidth.cpp build/threadpool.o
+	$(CXX) $(FLAGS) -Isrc $^ -o $@
+
 # The scalar reference must really be scalar.
 build/kernels_scalar.o build/ops_scalar.o: FLAGS += -fno-vectorize -fno-slp-vectorize
 
