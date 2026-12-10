@@ -60,5 +60,5 @@ void gemm_packed(const float* w, const float* x, size_t ldx, int inputs, int col
 // and its block scales at xs + t * cols / 32.
 void gemm_packed(const PanelQ8* w, const int8_t* x, const float* xs, int inputs, int cols, float* y, size_t ldy);
 void gemm_packed(const PanelQ4* w, const int8_t* x, const float* xs, int inputs, int cols, float* y, size_t ldy);
-// F32 with a single input and any number of panels: y[r] = dot(row r, x).
-void gemv_packed(const float* w, const float* x, int panels, int cols, float* y);
+// One F32 panel times a single input, overwriting y.
+void gemv_packed(const float* w, const float* x, int cols, float* y);

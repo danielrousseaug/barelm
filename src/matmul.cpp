@@ -11,7 +11,7 @@ bool is_quantized(DType t) { return t == DType::Q8_0 || t == DType::Q4_0; }
 // Working-set targets, sized for the 128 KB L1 data cache on Apple performance cores.
 constexpr int kL1Bytes = 64 * 1024;  // weights kept in L1 while inputs stream past
 constexpr int kF32Cols = 1024;       // F32 column block: 8 rows of it are 32 KB
-constexpr int kF32Rows = 32;         // the four panels gemv_packed runs side by side
+constexpr int kF32Rows = 32;         // rows per task
 
 Buffer allocate(size_t bytes) {
     void* p = nullptr;
@@ -37,7 +37,7 @@ void run_packed(const Matrix& w, const int8_t* q, const float* scale, int n, int
 void run_packed_f32(const Matrix& w, const float* x, int n, int begin, int end, float* y) {
     const auto* data = reinterpret_cast<const float*>(w.data);
     if (n == 1) {
-        gemv_packed(data + size_t(begin) * w.cols, x, (end - begin) / kPanelF32, w.cols, y + begin);
+        for (int r = begin; r < end; r += kPanelF32) gemv_packed(data + size_t(r) * w.cols, x, w.cols, y + r);
         return;
     }
     for (int t = 0; t < n; t++) std::fill(y + size_t(t) * w.rows + begin, y + size_t(t) * w.rows + end, 0.0f);

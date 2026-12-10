@@ -153,26 +153,24 @@ void gemm_packed(const float* w, const float* x, size_t ldx, int inputs, int col
     with_count(inputs, kernel);
 }
 
-// With a single input, one panel gives only two dependent chains. Running four
-// panels side by side gives eight.
-void gemv_packed(const float* w, const float* x, int panels, int cols, float* y) {
-    const size_t stride = size_t(cols) * kPanelF32;
-    int p = 0;
-    for (; p + 4 <= panels; p += 4, w += 4 * stride, y += 4 * kPanelF32) {
-        float32x4_t acc[8] = {};
-        for (int c = 0; c < cols; c++) {
-            const float32x4_t in = vdupq_n_f32(x[c]);
-            for (int k = 0; k < 4; k++) {
-                acc[2 * k] = vfmaq_f32(acc[2 * k], vld1q_f32(w + k * stride + 8 * c), in);
-                acc[2 * k + 1] = vfmaq_f32(acc[2 * k + 1], vld1q_f32(w + k * stride + 8 * c + 4), in);
-            }
+// With a single input the kernel above has only two dependent chains and would mostly
+// wait on itself. Four consecutive columns go to separate totals here instead, which
+// keeps the reads strictly sequential: this case is limited by memory, and walking
+// several panels at once measured slower.
+void gemv_packed(const float* w, const float* x, int cols, float* y) {
+    float32x4_t lo[4] = {}, hi[4] = {};
+    int c = 0;
+    for (; c + 4 <= cols; c += 4)
+        for (int k = 0; k < 4; k++) {
+            lo[k] = vfmaq_n_f32(lo[k], vld1q_f32(w + 8 * (c + k)), x[c + k]);
+            hi[k] = vfmaq_n_f32(hi[k], vld1q_f32(w + 8 * (c + k) + 4), x[c + k]);
         }
-        for (int k = 0; k < 8; k++) vst1q_f32(y + 4 * k, acc[k]);
+    for (; c < cols; c++) {
+        lo[0] = vfmaq_n_f32(lo[0], vld1q_f32(w + 8 * c), x[c]);
+        hi[0] = vfmaq_n_f32(hi[0], vld1q_f32(w + 8 * c + 4), x[c]);
     }
-    for (; p < panels; p++, w += stride, y += kPanelF32) {
-        std::fill(y, y + kPanelF32, 0.0f);
-        gemm_packed(w, x, 0, 1, cols, y, 0);
-    }
+    vst1q_f32(y, vaddq_f32(vaddq_f32(lo[0], lo[1]), vaddq_f32(lo[2], lo[3])));
+    vst1q_f32(y + 4, vaddq_f32(vaddq_f32(hi[0], hi[1]), vaddq_f32(hi[2], hi[3])));
 }
 
 // ------------------------------------------------------------ quantized kernels
