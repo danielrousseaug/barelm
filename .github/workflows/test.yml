@@ -1,0 +1,9 @@
+name: test
+on: [push, pull_request]
+jobs:
+  kernels:
+    runs-on: macos-latest  # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j4 all test-kernels
+      - run: make clean && make -j4 test-kernels CXXFLAGS="-O1 -g -mcpu=native -fsanitize=address,undefined -fno-sanitize-recover=all"
