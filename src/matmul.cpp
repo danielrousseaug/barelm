@@ -131,16 +131,21 @@ void Multiplier::run_rows(const Job& job, const float* x, int n, int begin, int 
     }
     const size_t stride = row_bytes(w.type, w.cols);
     for (int t = 0; t < n; t++) {
-        const float* xt = x + size_t(t) * w.cols;
-        const int8_t* qt = q_.data() + size_t(t) * w.cols;
-        const float* st = scale_.data() + size_t(t) * (w.cols / kBlock);
         float* y = job.y + size_t(t) * w.rows;
+        if (w.type == DType::F32) {
+            const float* xt = x + size_t(t) * w.cols;
+            for (int r = begin; r < end; r++) {
+                const auto* row = reinterpret_cast<const float*>(w.data + r * stride);
+                y[r] = kernel_ == Kernel::Scalar ? dot_scalar(row, xt, w.cols) : dot_neon(row, xt, w.cols);
+            }
+            continue;
+        }
+        const int8_t* q = q_.data() + size_t(t) * w.cols;
+        const float* s = scale_.data() + size_t(t) * (w.cols / kBlock);
         for (int r = begin; r < end; r++) {
             const uint8_t* row = w.data + r * stride;
-            if (w.type == DType::Q8_0) y[r] = dot(kernel_, reinterpret_cast<const BlockQ8*>(row), qt, st, w.cols);
-            else if (w.type == DType::Q4_0) y[r] = dot(kernel_, reinterpret_cast<const BlockQ4*>(row), qt, st, w.cols);
-            else if (kernel_ == Kernel::Scalar) y[r] = dot_scalar(reinterpret_cast<const float*>(row), xt, w.cols);
-            else y[r] = dot_neon(reinterpret_cast<const float*>(row), xt, w.cols);
+            y[r] = w.type == DType::Q8_0 ? dot(kernel_, reinterpret_cast<const BlockQ8*>(row), q, s, w.cols)
+                                         : dot(kernel_, reinterpret_cast<const BlockQ4*>(row), q, s, w.cols);
         }
     }
 }
