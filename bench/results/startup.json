@@ -1,0 +1,86 @@
+{
+  "machine": {
+    "cpu": "Apple M4",
+    "os": "macOS-15.7.9-arm64-arm-64bit",
+    "threads": 4,
+    "llama.cpp": "v1.2.0"
+  },
+  "results": {
+    "barelm": {
+      "f32": {
+        "first_token_ms": {
+          "median": 1098.5,
+          "min": 1055.0,
+          "max": 1358.6
+        },
+        "memory_mb": {
+          "median": 1513.1,
+          "min": 1512.4,
+          "max": 1514.2
+        }
+      },
+      "q8_0": {
+        "first_token_ms": {
+          "median": 444.4,
+          "min": 414.1,
+          "max": 475.3
+        },
+        "memory_mb": {
+          "median": 450.2,
+          "min": 449.7,
+          "max": 450.5
+        }
+      },
+      "q4_0": {
+        "first_token_ms": {
+          "median": 423.8,
+          "min": 418.0,
+          "max": 456.4
+        },
+        "memory_mb": {
+          "median": 292.5,
+          "min": 292.2,
+          "max": 293.6
+        }
+      }
+    },
+    "llama.cpp": {
+      "f32": {
+        "first_token_ms": {
+          "median": 2304.0,
+          "min": 2282.1,
+          "max": 2485.2
+        },
+        "memory_mb": {
+          "median": 93.6,
+          "min": 87.0,
+          "max": 94.7
+        }
+      },
+      "q8_0": {
+        "first_token_ms": {
+          "median": 594.4,
+          "min": 569.1,
+          "max": 670.1
+        },
+        "memory_mb": {
+          "median": 477.2,
+          "min": 475.5,
+          "max": 482.3
+        }
+      },
+      "q4_0": {
+        "first_token_ms": {
+          "median": 519.2,
+          "min": 480.1,
+          "max": 561.3
+        },
+        "memory_mb": {
+          "median": 312.4,
+          "min": 308.9,
+          "max": 317.1
+        }
+      }
+    }
+  }
+}

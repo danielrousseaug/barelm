@@ -5,7 +5,8 @@
     python bench/run.py startup     # cold process to first token, and peak memory
 
 Needs `make`, `make model` and `scripts/get_llamacpp.sh`. Writes bench/results/.
-Runs of the two engines alternate, so heat and background load hit both equally.
+Engines take turns one short run at a time, and every run waits for the machine to
+be mostly idle, so background load does not favor either one. Tables use medians.
 """
 import json
 import pathlib
@@ -46,7 +47,18 @@ def summary(samples):
     return {"median": round(statistics.median(samples), 1), "min": round(min(samples), 1), "max": round(max(samples), 1)}
 
 
-def compare(rounds=3, reps=3):
+def wait_for_idle(percent=80, attempts=20):
+    """Blocks until the CPU is mostly idle over a one-second window (macOS only)."""
+    if platform.system() != "Darwin":
+        return
+    for _ in range(attempts):
+        top = output(["top", "-l", "2", "-s", "1", "-n", "0", "-stats", "cpu"])
+        if float(re.findall(r"([\d.]+)% idle", top)[-1]) >= percent:
+            return
+    print("warning: machine stayed busy", file=sys.stderr)
+
+
+def compare(rounds=8, reps=1):
     engines = {"barelm": barelm, "llama.cpp": llama}
     if LLAMA_ACCELERATE.exists():
         engines["llama.cpp + Accelerate"] = lambda *a: llama(*a, bin_dir=LLAMA_ACCELERATE)
@@ -55,9 +67,9 @@ def compare(rounds=3, reps=3):
         order = list(engines.items())
         for kind in TYPES:
             for name, run in order if r % 2 == 0 else reversed(order):
+                wait_for_idle()
                 for phase, values in run(kind, 512, 64, reps).items():
                     samples.setdefault((name, kind, phase), []).extend(values)
-                time.sleep(0.5)
     out = {}
     for (name, kind, phase), values in samples.items():
         out.setdefault(name, {}).setdefault(kind, {})[phase] = summary(values)
@@ -76,7 +88,8 @@ def ladder():
     ]
     out = []
     for name, kind, kernel, threads in steps:
-        gen, reps = (16, 2) if kernel == "scalar" else (64, 5)
+        gen, reps = (16, 2) if kernel == "scalar" else (64, 7)
+        wait_for_idle()
         r = barelm(kind, 128, gen, reps, "--kernel", kernel, "-t", threads)
         out.append({"step": name, "type": kind, "kernel": kernel, "threads": threads,
                     "prompt": summary(r["prompt"]), "generate": summary(r["generate"])})
@@ -84,7 +97,7 @@ def ladder():
     return out
 
 
-def startup(rounds=7):
+def startup(rounds=5):
     """Whole-process time to print one token after a 512-token prompt, with the model
     file already in the OS cache, and the peak memory the process owns."""
     text = (ROOT / "models/wikitext/wikitext-2-raw/wiki.test.raw").read_text()[:4000]
@@ -108,6 +121,7 @@ def startup(rounds=7):
         times, memory = {n: [] for n in cmds}, {n: [] for n in cmds}
         for _ in range(rounds):
             for name, cmd in cmds.items():
+                wait_for_idle()
                 t0 = time.perf_counter()
                 p = subprocess.run(["/usr/bin/time", "-l", *map(str, cmd)], check=True, capture_output=True,
                                    text=True, stdin=subprocess.DEVNULL)

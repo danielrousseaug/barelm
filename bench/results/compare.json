@@ -1,0 +1,124 @@
+{
+  "machine": {
+    "cpu": "Apple M4",
+    "os": "macOS-15.7.9-arm64-arm-64bit",
+    "threads": 4,
+    "llama.cpp": "v1.2.0"
+  },
+  "results": {
+    "barelm": {
+      "f32": {
+        "prompt": {
+          "median": 583.7,
+          "min": 536.2,
+          "max": 628.0
+        },
+        "generate": {
+          "median": 48.5,
+          "min": 36.2,
+          "max": 50.6
+        }
+      },
+      "q8_0": {
+        "prompt": {
+          "median": 1478.0,
+          "min": 952.8,
+          "max": 1596.5
+        },
+        "generate": {
+          "median": 180.5,
+          "min": 128.2,
+          "max": 182.1
+        }
+      },
+      "q4_0": {
+        "prompt": {
+          "median": 1438.5,
+          "min": 1342.4,
+          "max": 1489.0
+        },
+        "generate": {
+          "median": 286.2,
+          "min": 248.3,
+          "max": 309.4
+        }
+      }
+    },
+    "llama.cpp": {
+      "f32": {
+        "prompt": {
+          "median": 233.7,
+          "min": 180.5,
+          "max": 243.8
+        },
+        "generate": {
+          "median": 49.4,
+          "min": 42.8,
+          "max": 50.0
+        }
+      },
+      "q8_0": {
+        "prompt": {
+          "median": 1321.8,
+          "min": 1091.7,
+          "max": 1434.4
+        },
+        "generate": {
+          "median": 173.1,
+          "min": 139.5,
+          "max": 175.2
+        }
+      },
+      "q4_0": {
+        "prompt": {
+          "median": 1395.4,
+          "min": 1175.1,
+          "max": 1432.0
+        },
+        "generate": {
+          "median": 276.6,
+          "min": 255.2,
+          "max": 278.8
+        }
+      }
+    },
+    "llama.cpp + Accelerate": {
+      "f32": {
+        "prompt": {
+          "median": 1535.3,
+          "min": 1408.0,
+          "max": 1578.3
+        },
+        "generate": {
+          "median": 48.5,
+          "min": 39.8,
+          "max": 49.3
+        }
+      },
+      "q8_0": {
+        "prompt": {
+          "median": 1232.1,
+          "min": 975.7,
+          "max": 1389.3
+        },
+        "generate": {
+          "median": 168.0,
+          "min": 138.8,
+          "max": 172.0
+        }
+      },
+      "q4_0": {
+        "prompt": {
+          "median": 1368.7,
+          "min": 1108.3,
+          "max": 1390.8
+        },
+        "generate": {
+          "median": 265.8,
+          "min": 232.7,
+          "max": 268.0
+        }
+      }
+    }
+  }
+}

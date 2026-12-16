@@ -1,0 +1,106 @@
+{
+  "machine": {
+    "cpu": "Apple M4",
+    "os": "macOS-15.7.9-arm64-arm-64bit",
+    "threads": 4,
+    "llama.cpp": "v1.2.0"
+  },
+  "results": [
+    {
+      "step": "Plain C++",
+      "type": "f32",
+      "kernel": "scalar",
+      "threads": 1,
+      "prompt": {
+        "median": 4.1,
+        "min": 4.1,
+        "max": 4.1
+      },
+      "generate": {
+        "median": 3.6,
+        "min": 3.6,
+        "max": 3.6
+      }
+    },
+    {
+      "step": "+ NEON vectors",
+      "type": "f32",
+      "kernel": "neon",
+      "threads": 1,
+      "prompt": {
+        "median": 58.4,
+        "min": 47.6,
+        "max": 60.2
+      },
+      "generate": {
+        "median": 45.6,
+        "min": 44.8,
+        "max": 46.1
+      }
+    },
+    {
+      "step": "+ packing and blocking",
+      "type": "f32",
+      "kernel": "packed",
+      "threads": 1,
+      "prompt": {
+        "median": 176.3,
+        "min": 175.2,
+        "max": 176.5
+      },
+      "generate": {
+        "median": 46.1,
+        "min": 44.6,
+        "max": 46.8
+      }
+    },
+    {
+      "step": "+ 4 threads",
+      "type": "f32",
+      "kernel": "packed",
+      "threads": 4,
+      "prompt": {
+        "median": 645.1,
+        "min": 641.6,
+        "max": 647.6
+      },
+      "generate": {
+        "median": 50.4,
+        "min": 50.1,
+        "max": 51.6
+      }
+    },
+    {
+      "step": "+ 8-bit weights",
+      "type": "q8_0",
+      "kernel": "packed",
+      "threads": 4,
+      "prompt": {
+        "median": 1807.9,
+        "min": 1471.5,
+        "max": 1816.5
+      },
+      "generate": {
+        "median": 181.9,
+        "min": 181.1,
+        "max": 200.2
+      }
+    },
+    {
+      "step": "+ 4-bit weights",
+      "type": "q4_0",
+      "kernel": "packed",
+      "threads": 4,
+      "prompt": {
+        "median": 1425.1,
+        "min": 1348.4,
+        "max": 1465.5
+      },
+      "generate": {
+        "median": 314.3,
+        "min": 308.5,
+        "max": 317.0
+      }
+    }
+  ]
+}
